@@ -44,6 +44,8 @@
 #define Gesture_DollarGestureEvent SDL_DollarGestureEvent
 #else
 
+#include <cmath>
+
 /* Set up for C function definitions, even when using C++ */
 #ifdef __cplusplus
 extern "C" {
@@ -179,7 +181,7 @@ typedef struct
 typedef struct
 {
     SDL_FPoint path[GESTURE_DOLLARNPOINTS];
-    unsigned long hash;
+    Sint64 hash;
 } GestureDollarTemplate;
 
 typedef struct
@@ -187,7 +189,7 @@ typedef struct
     SDL_TouchID touchID;
     SDL_FPoint centroid;
     GestureDollarPath dollarPath;
-    Uint16 numDownFingers;
+    int numDownFingers;
     int numDollarTemplates;
     GestureDollarTemplate *dollarTemplate;
     bool recording;
@@ -197,10 +199,9 @@ static GestureTouch *GestureTouches = NULL;
 static int GestureNumTouches = 0;
 static bool GestureRecordAll = false;
 
-
 static void GestureProcessEvent(const SDL_Event *event);
 
-static bool SDLCALL GestureEventWatch(void *userdata, SDL_Event *event)
+static bool SDLCALL GestureEventWatch(void *, SDL_Event *event)
 {
     GestureProcessEvent(event);
     return true;
@@ -228,6 +229,7 @@ static GestureTouch *GestureAddTouch(const SDL_TouchID touchID)
     return &GestureTouches[GestureNumTouches++];
 }
 
+#if 0
 static int GestureDelTouch(const SDL_TouchID touchID)
 {
     int i;
@@ -251,6 +253,7 @@ static int GestureDelTouch(const SDL_TouchID touchID)
     }
     return 0;
 }
+#endif
 
 static GestureTouch *GestureGetTouch(const SDL_TouchID touchID)
 {
@@ -430,7 +433,13 @@ Gesture_LoadDollarTemplates(SDL_TouchID touchID, SDL_IOStream *src)
     if (src == NULL) {
         return 0;
     }
-    if (touchID >= 0) {
+    /* In SDL2 this test was `touchID >= 0` leading to warnings from gcc
+       because SDL_TouchId is now Uint64. In SDL2 it was Sint64. The
+       documentation does not say what < 0 means here but the only defined
+       negative touchID was SDL_MOUSE_TOUCHID (-1). In SDL3 SDL_PEN_TOUCHID (-2)
+       has been added hence this test. Given the lack of documentation
+       it is impossible to say if this updated test is correct. */
+    if (touchID < SDL_PEN_TOUCHID) {
         for (i = 0; i < GestureNumTouches; i++) {
             if (GestureTouches[i].touchID == touchID) {
                 touch = &GestureTouches[i];
@@ -460,7 +469,8 @@ Gesture_LoadDollarTemplates(SDL_TouchID touchID, SDL_IOStream *src)
         }
 #endif
 
-        if (touchID >= 0) {
+        // See comment at line 436.
+        if (touchID < SDL_PEN_TOUCHID) {
             /* printf("Adding loaded gesture to 1 touch\n"); */
             if (GestureAddDollar(touch, templ.path) >= 0) {
                 loaded++;
@@ -663,7 +673,7 @@ static void GestureSendMulti(GestureTouch *touch, float dTheta, float dDist)
         mgesture.y = touch->centroid.y;
         mgesture.dTheta = dTheta;
         mgesture.dDist = dDist;
-        mgesture.numFingers = touch->numDownFingers;
+        mgesture.numFingers = (Uint16)touch->numDownFingers;
         SDL_PushEvent((SDL_Event*)&mgesture);
     }
 }
@@ -697,6 +707,13 @@ static void GestureSendDollarRecord(GestureTouch *touch, Gesture_ID gestureId)
     }
 }
 
+#if !defined(GESTURE_LOG_UP_DOWN_EVENTS)
+  #define GESTURE_LOG_UP_DOWN_EVENTS 0
+#endif
+#if !defined(GESTURE_LOG_MOTION_EVENTS)
+  #define GESTURE_LOG_MOTION_EVENTS 0
+#endif
+
 static void GestureProcessEvent(const SDL_Event *event)
 {
     float x, y;
@@ -712,21 +729,59 @@ static void GestureProcessEvent(const SDL_Event *event)
 
     if (event->type == SDL_EVENT_FINGER_MOTION || event->type == SDL_EVENT_FINGER_DOWN || event->type == SDL_EVENT_FINGER_UP) {
         GestureTouch *inTouch = GestureGetTouch(event->tfinger.touchID);
-
         if (inTouch == NULL) {  /* we maybe didn't see this one before. */
             inTouch = GestureAddTouch(event->tfinger.touchID);
             if (!inTouch) {
                 return;  /* oh well. */
             }
         }
+        int numDownFingersReported;
+        SDL_Finger** fingers = SDL_GetTouchFingers(event->tfinger.touchID, &numDownFingersReported);
 
         x = event->tfinger.x;
         y = event->tfinger.y;
 
         /* Finger Up */
         if (event->type == SDL_EVENT_FINGER_UP) {
+#if GESTURE_LOG_UP_DOWN_EVENTS
+            SDL_Log("GPE: Finger: %#" SDL_PRIx64 " UP. Device: %#" SDL_PRIx64 ", fingers: %i, x: %f, y: %f, press: %f",
+                    event->tfinger.fingerID, event->tfinger.touchID, numDownFingersReported,
+                    event->tfinger.x, event->tfinger.y, event->tfinger.pressure);
+#endif
             SDL_FPoint path[GESTURE_DOLLARNPOINTS];
-            inTouch->numDownFingers--;
+
+#if SDL_PLATFORM_MACOS
+            /* Workaround issue https://github.com/libsdl-org/SDL/issues/13428,
+               Extra SDL_EVENT_FINGER_{UP,DOWN} with mouse button press, by
+               ignoring events with fingerID of SDL_BUTTON_LEFT.
+
+               N.B. If SDL_HINT_MOUSE_TOUCH_EVENTS is set to 0 no touch
+               events are received from the trackpad. */
+            if (event->tfinger.fingerID == SDL_BUTTON_LEFT) return;
+#endif
+            /* Using the number of fingers returned by SDL_GetTouchFingers
+               is much more robust than counting finger up and down events.
+               With counting it is easy for the counted number to be higher
+               than the actual number. Unfortunately it has not been possible
+               to identify a sequence of actions that reliably reproduces
+               this but asserts have shown it happens often. Perhaps
+               sometimes a single UP or DOWN event is received for multiple
+               fingers.
+
+               Using the reported number is independent of how many events
+               are actually received. But, and this is a big one, in the
+               case of FINGER_UP SDL_GetTouchFingers reports the number of
+               fingers down *before* the up event.
+
+               N.B. In the case of a left button press on macOS,
+               SDL_GetTouchFingers reports 1 for the event that is not
+               ignored.
+               */
+            inTouch->numDownFingers = numDownFingersReported - 1;
+            assert(inTouch->numDownFingers >= 0);
+#if (GESTURE_LOG_UP_DOWN_EVENTS)
+            SDL_Log("GPE FINGER_UP, numDownFingers now = %i", inTouch->numDownFingers);
+#endif
 
             if (inTouch->recording) {
                 inTouch->recording = false;
@@ -751,7 +806,7 @@ static void GestureProcessEvent(const SDL_Event *event)
                 const float error = GestureDollarRecognize(&inTouch->dollarPath, &bestTempl, inTouch);
                 if (bestTempl >= 0) {
                     /* Send Event */
-                    const unsigned long gestureId = inTouch->dollarTemplate[bestTempl].hash;
+                    const Gesture_ID gestureId = inTouch->dollarTemplate[bestTempl].hash;
                     GestureSendDollar(inTouch, gestureId, error);
                     /* printf ("%s\n",);("Dollar error: %f\n",error); */
                 }
@@ -761,11 +816,47 @@ static void GestureProcessEvent(const SDL_Event *event)
             if (inTouch->numDownFingers > 0) {
                 inTouch->centroid.x = (inTouch->centroid.x * (inTouch->numDownFingers + 1) - x) / inTouch->numDownFingers;
                 inTouch->centroid.y = (inTouch->centroid.y * (inTouch->numDownFingers + 1) - y) / inTouch->numDownFingers;
+            } else {
+                inTouch->centroid.x = inTouch->centroid.y = 0.0f;
             }
         } else if (event->type == SDL_EVENT_FINGER_MOTION) {
+            /* There is one FINGER_MOTION event per down finger. x,y gives
+               the position of the finger whose id is in the event. */
             const float dx = event->tfinger.dx;
             const float dy = event->tfinger.dy;
             GestureDollarPath *path = &inTouch->dollarPath;
+
+#if GESTURE_LOG_MOTION_EVENTS
+           SDL_Log("GPE: Finger: %#" SDL_PRIx64 " MOTION: device: %#" SDL_PRIx64 ", timestamp = %"
+                    SDL_PRIu64 ", fingers: %i, x: %f, y: %f, press: %f, numDownFingers: %i",
+                    event->tfinger.fingerID, event->tfinger.touchID, event->tfinger.timestamp,
+                    numDownFingersReported, event->tfinger.x, event->tfinger.y, event->tfinger.pressure,
+                    inTouch->numDownFingers);
+#endif
+            assert(numDownFingersReported > 0);
+#if SDL_PLATFORM_MACOS
+            /* Workaround issue https://github.com/libsdl-org/SDL/issues/13428.
+               See comment at line 753 for more details. */
+            if (event->tfinger.fingerID == SDL_BUTTON_LEFT) return;
+            /* SDL_GetTouchFingers reports 2 fingers down in the motion event
+               for the other finger during button press. Fix up the number of
+               fingers. */
+            uint32_t reportedNumFingers = numDownFingersReported;
+            for (uint32_t i = 0; i < reportedNumFingers; i++) {
+                if (fingers[i]->id == SDL_BUTTON_LEFT) {
+                    numDownFingersReported--;
+                    break;
+                }
+            }
+#endif
+            /* See comment at line 762. One case where the count reliably
+               differs from reported is on iOS. When touching, dragging and
+               releasing 2 fingers, iOS sends a BUTTON_DOWN and BUTTON_UP
+               for one of the fingers. When the finger corresponding to the
+               button is raised, it sends the BUTTON_UP followed by the
+               FINGER_UP but FINGER_MOTION events can come before the
+               FINGER_UP and those events have only one finger down. */
+            inTouch->numDownFingers = numDownFingersReported;
             if (path->numPoints < GESTURE_MAX_DOLLAR_PATH_SIZE) {
                 path->p[path->numPoints].x = inTouch->centroid.x;
                 path->p[path->numPoints].y = inTouch->centroid.y;
@@ -781,7 +872,7 @@ static void GestureProcessEvent(const SDL_Event *event)
 
             inTouch->centroid.x += dx / inTouch->numDownFingers;
             inTouch->centroid.y += dy / inTouch->numDownFingers;
-            /* printf("Centrid : (%f,%f)\n",inTouch->centroid.x,inTouch->centroid.y); */
+            /* printf("Centroid : (%f,%f)\n",inTouch->centroid.x,inTouch->centroid.y); */
             if (inTouch->numDownFingers > 1) {
                 SDL_FPoint lv; /* Vector from centroid to last x,y position */
                 SDL_FPoint v;  /* Vector from centroid to current x,y position */
@@ -832,21 +923,39 @@ static void GestureProcessEvent(const SDL_Event *event)
             break;
             pressure? */
         } else if (event->type == SDL_EVENT_FINGER_DOWN) {
-            inTouch->numDownFingers++;
-            inTouch->centroid.x = (inTouch->centroid.x * (inTouch->numDownFingers - 1) +
-                                   x) /
-                                  inTouch->numDownFingers;
-            inTouch->centroid.y = (inTouch->centroid.y * (inTouch->numDownFingers - 1) +
-                                   y) /
-                                  inTouch->numDownFingers;
-            /* printf("Finger Down: (%f,%f). Centroid: (%f,%f\n",x,y,
-                 inTouch->centroid.x,inTouch->centroid.y); */
+#if (GESTURE_LOG_UP_DOWN_EVENTS)
+            SDL_Log("GPE: Finger: %#" SDL_PRIx64 " DOWN. Device: %#" SDL_PRIx64 ", fingers: %i, x: %f, y: %f, press: %f",
+                    event->tfinger.fingerID, event->tfinger.touchID, numDownFingersReported,
+                    event->tfinger.x, event->tfinger.y, event->tfinger.pressure);
+#endif
+#if SDL_PLATFORM_MACOS
+            /* See comment starting at line 753. */
+            if (event->tfinger.fingerID == SDL_BUTTON_LEFT) return;
+#endif
+            /* Using the number of fingers returned by SDL_GetTouchFingers
+               is much more robust than counting finger up and down events.
+               With counting it is easy for the counted number to be higher
+               than the actual number. Unfortunately it has not been possible
+               to identify a sequence of actions that reliably reproduces
+               this. Using the reported number is independent of how many
+               events are actually received. */
+            inTouch->numDownFingers = numDownFingersReported;
+            inTouch->centroid.x = inTouch->centroid.y = 0.0;
+            for (i = 0; i < numDownFingersReported; i++) {
+                inTouch->centroid.x += fingers[i]->x;
+                inTouch->centroid.y += fingers[i]->y;
+            }
+            inTouch->centroid.x /= numDownFingersReported;
+            inTouch->centroid.y /= numDownFingersReported;
+            //printf("Finger Down: (%f,%f). Centroid: (%f,%f\n",x,y,
+            //     inTouch->centroid.x,inTouch->centroid.y);
 
             inTouch->dollarPath.length = 0;
             inTouch->dollarPath.p[0].x = x;
             inTouch->dollarPath.p[0].y = y;
             inTouch->dollarPath.numPoints = 1;
         }
+        SDL_free(fingers);
     }
 }
 
